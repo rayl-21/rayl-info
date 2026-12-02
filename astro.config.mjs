@@ -7,5 +7,6 @@ import tailwind from "@astrojs/tailwind";
 // https://astro.build/config
 export default defineConfig({
 	site: "https://rayl.info",
-	integrations: [tailwind(), sitemap(), mdx()],
+	// Base styles are imported by layouts/main.astro so the homepage does not load Tailwind.
+	integrations: [tailwind({ applyBaseStyles: false }), sitemap(), mdx()],
 });
