@@ -1,0 +1,43 @@
+---
+import "@fontsource/bebas-neue/latin-400.css";
+import "@fontsource/inter-tight/latin-300.css";
+import "@fontsource/inter-tight/latin-400.css";
+import "@fontsource/inter-tight/latin-500.css";
+import "@fontsource/jetbrains-mono/latin-400.css";
+import bebas from "@fontsource/bebas-neue/files/bebas-neue-latin-400-normal.woff2?url";
+import inter300 from "@fontsource/inter-tight/files/inter-tight-latin-300-normal.woff2?url";
+import inter400 from "@fontsource/inter-tight/files/inter-tight-latin-400-normal.woff2?url";
+import PersonSchema from "../components/person-schema.astro";
+import SEO from "../components/seo.astro";
+
+const { title, description } = Astro.props;
+---
+
+<!doctype html>
+<html lang="en" class="home">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#070605" />
+    <title>{title}</title>
+    <SEO title={title} description={description} />
+    <PersonSchema />
+    <link rel="preload" as="font" type="font/woff2" href={bebas} crossorigin />
+    <link rel="preload" as="font" type="font/woff2" href={inter300} crossorigin />
+    <link rel="preload" as="font" type="font/woff2" href={inter400} crossorigin />
+    <link rel="icon" type="image/x-icon" href="/favicon.ico" />
+    <script is:inline>
+      (function () {
+        var d = document.documentElement;
+        if (!matchMedia("(prefers-reduced-motion: reduce)").matches) d.classList.add("motion");
+        // If the page script never runs, show everything instead of leaving reveals hidden.
+        setTimeout(function () { if (!window.__homeUi) d.classList.remove("motion"); }, 4000);
+      })();
+    </script>
+    <Fragment set:html={import.meta.env.HEADER_INJECT} />
+  </head>
+  <body>
+    <slot />
+    <Fragment set:html={import.meta.env.FOOTER_INJECT} />
+  </body>
+</html>
