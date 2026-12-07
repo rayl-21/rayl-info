@@ -28,6 +28,21 @@ function watchStages(onStage: (stage: number) => void) {
 	}
 }
 
+/** The fixed nav blends by difference over the dark stages; over a paper sheet it switches to plain dark ink. */
+function navOverPaper() {
+	for (const el of document.querySelectorAll<HTMLElement>(".paper")) {
+		ScrollTrigger.create({
+			trigger: el,
+			start: "top 40px",
+			end: "bottom 40px",
+			toggleClass: {
+				targets: document.documentElement,
+				className: "nav-on-paper",
+			},
+		});
+	}
+}
+
 function smoothScroll() {
 	const lenis = new Lenis({ lerp: 0.085 });
 	lenis.on("scroll", ScrollTrigger.update);
@@ -131,10 +146,13 @@ function cursor() {
 		r.y += (p.y - r.y) * 0.16;
 		ring.style.transform = `translate(${r.x}px,${r.y}px)`;
 	});
-	for (const a of document.querySelectorAll("a")) {
-		a.addEventListener("pointerenter", () => root.classList.add("hover"));
-		a.addEventListener("pointerleave", () => root.classList.remove("hover"));
-	}
+	// The ring grows over controls and steps aside over reading text, where it would sit on the words.
+	addEventListener("pointerover", (e) => {
+		const t = e.target instanceof Element ? e.target : null;
+		const control = !!t?.closest(".btn, .textlink, .all, header a, footer a");
+		root.classList.toggle("hover", control);
+		root.classList.toggle("text", !control && !!t?.closest("p, h2, h4, .post"));
+	});
 	for (const el of document.querySelectorAll<HTMLElement>(".magnetic")) {
 		el.addEventListener("pointermove", (e) => {
 			const b = el.getBoundingClientRect();
@@ -156,6 +174,7 @@ export function initUi({ reducedMotion, onStage }: UiOptions) {
 	const clockEl = document.getElementById("clock");
 	if (clockEl) clock(clockEl);
 	watchStages(onStage);
+	navOverPaper();
 	if (reducedMotion) return;
 	smoothScroll();
 	reveals();

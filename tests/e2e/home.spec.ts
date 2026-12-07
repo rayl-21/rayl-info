@@ -133,3 +133,32 @@ test("paints fast on a throttled phone connection", async ({ page }, info) => {
 	expect(fcp).toBeLessThan(1800);
 	expect(lcp).toBeLessThan(2500);
 });
+
+test("the nav switches to dark ink while the manila writing sheet is under it", async ({
+	page,
+}) => {
+	await page.goto("/");
+	const header = page.locator("header");
+	await expect(header).toHaveCSS("mix-blend-mode", "difference");
+	await page.locator("#writing").evaluate((el) => el.scrollIntoView());
+	await page.evaluate(() => window.scrollBy(0, 200));
+	await expect(page.locator("html")).toHaveClass(/nav-on-paper/);
+	await expect(header).toHaveCSS("mix-blend-mode", "normal");
+	await page.evaluate(() => window.scrollTo(0, 0));
+	await expect(page.locator("html")).not.toHaveClass(/nav-on-paper/);
+});
+
+test("the typed line and the bio sit inside the first screen, clear of its bottom edge", async ({
+	page,
+}) => {
+	await page.goto("/");
+	const vh = await page.evaluate(() => innerHeight);
+	for (const sel of [".type", ".hero-meta p"]) {
+		const box = await page.locator(sel).boundingBox();
+		expect(box, sel).not.toBeNull();
+		expect(
+			vh - ((box?.y ?? 0) + (box?.height ?? 0)),
+			sel,
+		).toBeGreaterThanOrEqual(24);
+	}
+});
