@@ -1,9 +1,13 @@
 import { expect, test } from "@playwright/test";
 import {
 	GLOBE_RADIUS,
+	type Point2,
 	SHELL_SHARE,
+	TONE,
 	buildTargets,
+	isNorthAmerica,
 	normalizeTextPoints,
+	sampleMask,
 } from "../../src/lib/home/targets";
 
 function seeded(seed: number) {
@@ -55,12 +59,12 @@ test.describe("buildTargets", () => {
 			expect(a.length).toBe(3000);
 		}
 		expect(t.rand.length).toBe(1000);
-		expect(t.cyan.length).toBe(1000);
+		expect(t.tone.length).toBe(1000);
 	});
 
 	test("every coordinate is a finite number", () => {
 		const t = buildTargets(2000, textPoints, seeded(2));
-		for (const a of [t.text, t.star, t.globe, t.galaxy, t.rand, t.cyan]) {
+		for (const a of [t.text, t.star, t.globe, t.galaxy, t.rand, t.tone]) {
 			expect(a.every(Number.isFinite)).toBe(true);
 		}
 	});
@@ -86,20 +90,30 @@ test.describe("buildTargets", () => {
 		}
 	});
 
-	test("the remaining globe targets form a ring outside the shell", () => {
+	test("the particles past the shell fill North America on the globe surface", () => {
 		const n = 2000;
 		const t = buildTargets(n, textPoints, seeded(5));
 		for (let i = Math.floor(n * SHELL_SHARE); i < n; i++) {
-			const r = Math.hypot(t.globe[i * 3], t.globe[i * 3 + 2]);
-			expect(r).toBeGreaterThan(GLOBE_RADIUS * 1.5);
+			const [x, y, z] = [
+				t.globe[i * 3],
+				t.globe[i * 3 + 1],
+				t.globe[i * 3 + 2],
+			];
+			expect(Math.abs(Math.hypot(x, y, z) - GLOBE_RADIUS)).toBeLessThan(0.01);
+			expect(t.land[i]).toBe(1);
 		}
 	});
 
-	test("about 30 percent of particles are cyan, like the current site", () => {
-		const t = buildTargets(20000, textPoints, seeded(6));
-		const share = t.cyan.reduce((s, v) => s + v, 0) / 20000;
-		expect(share).toBeGreaterThan(0.27);
-		expect(share).toBeLessThan(0.33);
+	test("particles split into low, mid and high tones of one neutral ink", () => {
+		const n = 20000;
+		const t = buildTargets(n, textPoints, seeded(6));
+		const tally = (v: number) => t.tone.filter((x) => x === v).length;
+		expect(tally(TONE.low) + tally(TONE.mid) + tally(TONE.high)).toBe(n);
+		const count = (v: number) => tally(v) / n;
+		expect(count(TONE.low)).toBeCloseTo(0.65, 1);
+		expect(count(TONE.mid)).toBeCloseTo(0.3, 1);
+		expect(count(TONE.high)).toBeGreaterThan(0.03);
+		expect(count(TONE.high)).toBeLessThan(0.07);
 	});
 
 	test("the same seed gives the same targets", () => {
@@ -112,4 +126,90 @@ test.describe("buildTargets", () => {
 		expect(() => buildTargets(0, textPoints)).toThrow(/count/);
 		expect(() => buildTargets(1.5, textPoints)).toThrow(/count/);
 	});
+});
+
+test.describe("sampleMask", () => {
+	const w = 60;
+	const h = 60;
+	const alpha = new Uint8ClampedArray(w * h * 4);
+	for (let y = 10; y < 50; y++)
+		for (let x = 10; x < 50; x++) alpha[(y * w + x) * 4 + 3] = 255;
+	const at = (pts: Point2[], x: number, y: number) =>
+		pts.filter(([px, py]) => Math.floor(px) === x && Math.floor(py) === y)
+			.length;
+
+	test("keeps only filled pixels", () => {
+		const pts = sampleMask(alpha, w, h, 2, 5, () => 0);
+		expect(pts.every(([x, y]) => x >= 10 && x < 50 && y >= 10 && y < 50)).toBe(
+			true,
+		);
+	});
+
+	test("counts stroke interiors twice and stroke edges once, so letters get body", () => {
+		const pts = sampleMask(alpha, w, h, 2, 5, () => 0);
+		expect(at(pts, 30, 30)).toBe(2);
+		expect(at(pts, 10, 30)).toBe(1);
+		expect(at(pts, 30, 48)).toBe(1);
+	});
+});
+
+test.describe("isNorthAmerica", () => {
+	test("places major freight cities on land", () => {
+		for (const [lat, lon] of [
+			[34.05, -118.24],
+			[41.88, -87.63],
+			[32.78, -96.8],
+			[40.71, -74.0],
+			[47.61, -122.33],
+			[19.43, -99.13],
+			[61.2, -149.9],
+		])
+			expect(isNorthAmerica(lat, lon), `${lat},${lon}`).toBe(true);
+	});
+
+	test("leaves oceans, Hudson Bay and other continents out", () => {
+		for (const [lat, lon] of [
+			[30, -140],
+			[35, -50],
+			[25, -90],
+			[59, -86],
+			[48.85, 2.35],
+			[-23.5, -46.6],
+			[35.7, 139.7],
+		])
+			expect(isNorthAmerica(lat, lon), `${lat},${lon}`).toBe(false);
+	});
+});
+
+test("marks the globe shell particles that fall on North America as land", () => {
+	const n = 20000;
+	const t = buildTargets(
+		n,
+		normalizeTextPoints(
+			[
+				[0, 0],
+				[1, 1],
+			],
+			10,
+		),
+	);
+	const shell = Math.floor(n * SHELL_SHARE);
+	const share = t.land.subarray(0, shell).reduce((s, v) => s + v, 0) / shell;
+	expect(share).toBeGreaterThan(0.02);
+	expect(share).toBeLessThan(0.08);
+});
+
+test("still builds targets when the random source is constant", () => {
+	const t = buildTargets(
+		500,
+		normalizeTextPoints(
+			[
+				[0, 0],
+				[1, 1],
+			],
+			10,
+		),
+		() => 0.5,
+	);
+	expect(t.globe.every(Number.isFinite)).toBe(true);
 });

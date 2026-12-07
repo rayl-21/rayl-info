@@ -1,34 +1,34 @@
 import {
-	AdditiveBlending,
 	BufferAttribute,
 	BufferGeometry,
 	Clock,
+	Color,
 	Float32BufferAttribute,
 	Group,
-	Line,
+	NormalBlending,
 	PerspectiveCamera,
 	Plane,
 	Points,
 	QuadraticBezierCurve3,
 	Raycaster,
+	SRGBColorSpace,
 	Scene,
 	ShaderMaterial,
 	Vector2,
 	Vector3,
 	WebGLRenderer,
 } from "three";
-import { EffectComposer } from "three/addons/postprocessing/EffectComposer.js";
-import { RenderPass } from "three/addons/postprocessing/RenderPass.js";
-import { ShaderPass } from "three/addons/postprocessing/ShaderPass.js";
-import { UnrealBloomPass } from "three/addons/postprocessing/UnrealBloomPass.js";
 import { CAMERA_FOV, CAMERA_Z, stageLayout } from "./layout";
 import { particleFragment, particleVertex } from "./shaders";
 import {
 	GLOBE_RADIUS,
+	GLOBE_TILT,
 	type Point2,
 	TEXT_WIDTH,
 	buildTargets,
+	globePoint,
 	normalizeTextPoints,
+	sampleMask,
 } from "./targets";
 
 export interface SceneOptions {
@@ -60,15 +60,7 @@ async function sampleName(text: string): Promise<Point2[]> {
 	g.textBaseline = "middle";
 	g.font = '400 215px "Bebas Neue", Impact, sans-serif';
 	g.fillText(text, w / 2, h / 2 + 8);
-	const d = g.getImageData(0, 0, w, h).data;
-	const pts: Point2[] = [];
-	for (let y = 0; y < h; y += 2) {
-		for (let x = 0; x < w; x += 2) {
-			if (d[(y * w + x) * 4 + 3] > 128)
-				pts.push([x + Math.random() * 2, y + Math.random() * 2]);
-		}
-	}
-	return pts;
+	return sampleMask(g.getImageData(0, 0, w, h).data, w, h, 2, 5);
 }
 
 const easeInOutCubic = (t: number) =>
@@ -110,85 +102,136 @@ const ROUTES: [number, number][] = [
 ];
 
 function latLon(lat: number, lon: number, r: number) {
-	const phi = ((90 - lat) * Math.PI) / 180;
-	const theta = ((lon + 180) * Math.PI) / 180;
-	return new Vector3(
-		-r * Math.sin(phi) * Math.cos(theta),
-		r * Math.cos(phi),
-		r * Math.sin(phi) * Math.sin(theta),
-	);
+	return new Vector3(...globePoint(lat, lon, r));
 }
 
-function buildRoutes(time: { value: number }, pixelRatio: { value: number }) {
+/** The one lane drawn in the accent: Los Angeles to Dallas, the home hub's busiest freight corridor. */
+const FEATURED_ROUTE = 0;
+const HOME_HUB = 0;
+
+interface Palette {
+	paper: Color;
+	ink: Color;
+	accent: Color;
+	low: Color;
+	mid: Color;
+	high: Color;
+}
+
+/** Reads a colour token from CSS, so the palette is decided once, in the stylesheet. */
+function cssColor(probe: CanvasRenderingContext2D, name: string): Color {
+	const value = getComputedStyle(document.documentElement)
+		.getPropertyValue(name)
+		.trim();
+	if (!value) throw new Error(`cssColor: ${name} is not set`);
+	probe.clearRect(0, 0, 1, 1);
+	probe.fillStyle = value;
+	probe.fillRect(0, 0, 1, 1);
+	const [r, g, b] = probe.getImageData(0, 0, 1, 1).data;
+	return new Color().setRGB(r / 255, g / 255, b / 255, SRGBColorSpace);
+}
+
+function readPalette(): Palette {
+	const probe = document
+		.createElement("canvas")
+		.getContext("2d", { willReadFrequently: true });
+	if (!probe) throw new Error("readPalette: 2D canvas is not available");
+	const read = (name: string) => cssColor(probe, name);
+	return {
+		paper: read("--paper"),
+		ink: read("--ink"),
+		accent: read("--accent"),
+		low: read("--point-low"),
+		mid: read("--point-mid"),
+		high: read("--point-high"),
+	};
+}
+
+/** Shaders get the sRGB triple as written: the renderer applies no colour transform to raw shader output. */
+function srgb(c: Color): Vector3 {
+	const o = { r: 0, g: 0, b: 0 };
+	c.getRGB(o, SRGBColorSpace);
+	return new Vector3(o.r, o.g, o.b);
+}
+
+function routePoints(a: number, b: number, n: number): Vector3[] {
+	const A = latLon(...HUBS[a], GLOBE_RADIUS);
+	const B = latLon(...HUBS[b], GLOBE_RADIUS);
+	const mid = A.clone()
+		.add(B)
+		.multiplyScalar(0.5)
+		.normalize()
+		.multiplyScalar(GLOBE_RADIUS + A.distanceTo(B) * 0.45);
+	return new QuadraticBezierCurve3(A, mid, B).getPoints(n - 1);
+}
+
+/** Routes are drawn as particles too: faint ink lanes, and one dense accent lane with a travelling head. */
+function buildRoutes(
+	palette: Palette,
+	time: { value: number },
+	pixelRatio: { value: number },
+) {
 	const group = new Group();
 	const vis = { value: 0 };
-	const arcMat = new ShaderMaterial({
-		uniforms: { uTime: time, uVis: vis },
-		transparent: true,
-		depthWrite: false,
-		blending: AdditiveBlending,
-		vertexShader:
-			"attribute float aT; attribute float aOff; varying float vT; varying float vOff;" +
-			"void main(){ vT=aT; vOff=aOff; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.); }",
-		fragmentShader:
-			"uniform float uTime, uVis; varying float vT; varying float vOff;" +
-			"void main(){ float head=fract(uTime*.22+vOff); float tail=smoothstep(head-.28,head,vT)*step(vT,head);" +
-			"gl_FragColor=vec4(vec3(.13,.83,.93)*(1.+tail*1.5),(.28+tail*1.2)*uVis); }",
-	});
+	const pos: number[] = [];
+	const along: number[] = [];
+	const featured: number[] = [];
 	ROUTES.forEach(([a, b], k) => {
-		const A = latLon(...HUBS[a], GLOBE_RADIUS);
-		const B = latLon(...HUBS[b], GLOBE_RADIUS);
-		const mid = A.clone()
-			.add(B)
-			.multiplyScalar(0.5)
-			.normalize()
-			.multiplyScalar(GLOBE_RADIUS + A.distanceTo(B) * 0.45);
-		const pts = new QuadraticBezierCurve3(A, mid, B).getPoints(80);
-		const g = new BufferGeometry().setFromPoints(pts);
-		g.setAttribute(
-			"aT",
-			new BufferAttribute(new Float32Array(pts.map((_, j) => j / 80)), 1),
-		);
-		g.setAttribute(
-			"aOff",
-			new BufferAttribute(new Float32Array(pts.length).fill(k * 0.137), 1),
-		);
-		group.add(new Line(g, arcMat));
+		const isFeatured = k === FEATURED_ROUTE ? 1 : 0;
+		const pts = routePoints(a, b, isFeatured ? 220 : 90);
+		pts.forEach((p, j) => {
+			pos.push(p.x, p.y, p.z);
+			along.push(j / (pts.length - 1));
+			featured.push(isFeatured);
+		});
 	});
-	const hubGeo = new BufferGeometry();
-	hubGeo.setAttribute(
-		"position",
-		new Float32BufferAttribute(
-			HUBS.flatMap((h) => latLon(...h, GLOBE_RADIUS * 1.005).toArray()),
-			3,
-		),
-	);
-	const hubMat = new ShaderMaterial({
-		uniforms: { uOp: vis, uTime: time, uPR: pixelRatio },
+	HUBS.forEach((h, i) => {
+		const p = latLon(...h, GLOBE_RADIUS * 1.005);
+		pos.push(p.x, p.y, p.z);
+		along.push(-1);
+		featured.push(i === HOME_HUB ? 1 : 0);
+	});
+	const geo = new BufferGeometry();
+	geo.setAttribute("position", new Float32BufferAttribute(pos, 3));
+	geo.setAttribute("aT", new Float32BufferAttribute(along, 1));
+	geo.setAttribute("aFeat", new Float32BufferAttribute(featured, 1));
+	const mat = new ShaderMaterial({
+		uniforms: {
+			uTime: time,
+			uVis: vis,
+			uPR: pixelRatio,
+			uInk: { value: srgb(palette.ink) },
+			uAccent: { value: srgb(palette.accent) },
+		},
 		transparent: true,
 		depthWrite: false,
-		blending: AdditiveBlending,
-		vertexShader:
-			"uniform float uTime, uPR; varying float vP; void main(){ vec4 mv=modelViewMatrix*vec4(position,1.);" +
-			"gl_Position=projectionMatrix*mv; vP=.5+.5*sin(uTime*2.+position.x*9.); gl_PointSize=(90.+vP*50.)*uPR/-mv.z; }",
-		fragmentShader:
-			"uniform float uOp; varying float vP; void main(){ float d=length(gl_PointCoord-.5);" +
-			"float core=smoothstep(.12,.0,d); float ring=smoothstep(.04,.0,abs(d-.18-vP*.2))*(1.-vP);" +
-			"gl_FragColor=vec4(vec3(.65,.95,1.),(core+ring*.8)*uOp); }",
+		blending: NormalBlending,
+		vertexShader: /* glsl */ `
+attribute float aT; attribute float aFeat;
+uniform float uTime, uPR; varying float vFeat; varying float vA;
+void main(){
+  vec4 mv = modelViewMatrix * vec4(position, 1.);
+  gl_Position = projectionMatrix * mv;
+  vFeat = aFeat;
+  bool hub = aT < 0.;
+  float head = fract(uTime * .12);
+  float trail = aFeat * smoothstep(head - .25, head, aT) * step(aT, head);
+  float size = hub ? (aFeat > .5 ? 34. : 20.) : (aFeat > .5 ? 18. + trail * 8. : 10.);
+  vec4 centre = modelViewMatrix * vec4(0., 0., 0., 1.);
+  float rear = step(mv.z, centre.z);
+  gl_PointSize = size * uPR / -mv.z;
+  vA = (hub ? 1. : (aFeat > .5 ? .85 + trail * .15 : .35)) * mix(1., .3, rear);
+}`,
+		fragmentShader: /* glsl */ `
+uniform float uVis; uniform vec3 uInk, uAccent; varying float vFeat; varying float vA;
+void main(){
+  float a = smoothstep(.5, .36, length(gl_PointCoord - .5));
+  gl_FragColor = vec4(mix(uInk, uAccent, vFeat), a * vA * uVis);
+}`,
 	});
-	group.add(new Points(hubGeo, hubMat));
+	group.add(new Points(geo, mat));
 	return { group, vis };
 }
-
-const LENS_SHADER = {
-	uniforms: { tDiffuse: { value: null }, uAb: { value: 0.0016 } },
-	vertexShader:
-		"varying vec2 vUv; void main(){ vUv=uv; gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.); }",
-	fragmentShader:
-		"uniform sampler2D tDiffuse; uniform float uAb; varying vec2 vUv;" +
-		"void main(){ vec2 d=vUv-.5; float k=dot(d,d)*8.*uAb;" +
-		"gl_FragColor=vec4(texture2D(tDiffuse,vUv+d*k).r,texture2D(tDiffuse,vUv).g,texture2D(tDiffuse,vUv-d*k).b,1.); }",
-};
 
 export async function startScene(opts: SceneOptions): Promise<SceneHandle> {
 	const textPoints = normalizeTextPoints(
@@ -205,7 +248,8 @@ export async function startScene(opts: SceneOptions): Promise<SceneHandle> {
 		powerPreference: "high-performance",
 	});
 	renderer.setPixelRatio(opts.pixelRatio);
-	renderer.setClearColor(0x070605, 1);
+	const palette = readPalette();
+	renderer.setClearColor(palette.paper, 1);
 	const scene = new Scene();
 	const camera = new PerspectiveCamera(CAMERA_FOV, 1, 0.1, 100);
 	camera.position.set(0, 0, CAMERA_Z);
@@ -217,7 +261,8 @@ export async function startScene(opts: SceneOptions): Promise<SceneHandle> {
 	geo.setAttribute("aGlobe", new BufferAttribute(t.globe, 3));
 	geo.setAttribute("aGalaxy", new BufferAttribute(t.galaxy, 3));
 	geo.setAttribute("aRand", new BufferAttribute(t.rand, 1));
-	geo.setAttribute("aCyan", new BufferAttribute(t.cyan, 1));
+	geo.setAttribute("aTone", new BufferAttribute(t.tone, 1));
+	geo.setAttribute("aLand", new BufferAttribute(t.land, 1));
 
 	const u = {
 		uTime: { value: 0 },
@@ -228,10 +273,14 @@ export async function startScene(opts: SceneOptions): Promise<SceneHandle> {
 		uMouseStrength: { value: 0 },
 		uPR: { value: opts.pixelRatio },
 		uSize: { value: 30 },
+		uLow: { value: srgb(palette.low) },
+		uMid: { value: srgb(palette.mid) },
+		uHigh: { value: srgb(palette.high) },
 		uTextScale: { value: 1 },
 		uTextY: { value: 0.45 },
 		uFooterY: { value: 2.55 },
 		uObj: { value: 1 },
+		uTilt: { value: GLOBE_TILT },
 		uGlobeOff: { value: new Vector3() },
 		uGalaxyOff: { value: new Vector3() },
 	};
@@ -243,22 +292,15 @@ export async function startScene(opts: SceneOptions): Promise<SceneHandle> {
 			fragmentShader: particleFragment,
 			transparent: true,
 			depthWrite: false,
-			blending: AdditiveBlending,
+			blending: NormalBlending,
 		}),
 	);
 	points.frustumCulled = false;
 	scene.add(points);
 
-	const routes = buildRoutes(u.uTime, u.uPR);
-	routes.group.rotation.x = 0.32;
+	const routes = buildRoutes(palette, u.uTime, u.uPR);
+	routes.group.rotation.x = GLOBE_TILT;
 	scene.add(routes.group);
-
-	const composer = new EffectComposer(renderer);
-	composer.setPixelRatio(opts.pixelRatio);
-	composer.addPass(new RenderPass(scene, camera));
-	const bloom = new UnrealBloomPass(new Vector2(256, 256), 0.55, 0.18, 0.42);
-	composer.addPass(bloom);
-	composer.addPass(new ShaderPass(LENS_SHADER));
 
 	function fit() {
 		const w = window.innerWidth;
@@ -266,8 +308,6 @@ export async function startScene(opts: SceneOptions): Promise<SceneHandle> {
 		camera.aspect = w / h;
 		camera.updateProjectionMatrix();
 		renderer.setSize(w, h, false);
-		composer.setSize(w, h);
-		bloom.setSize(w / 2, h / 2);
 		const l = stageLayout(w / h);
 		u.uTextScale.value = l.textScale;
 		u.uTextY.value = l.textY;
@@ -305,7 +345,7 @@ export async function startScene(opts: SceneOptions): Promise<SceneHandle> {
 	function tick() {
 		const time = clock.getElapsedTime();
 		u.uTime.value = time;
-		u.uRot.value = Math.sin(time * 0.16) * 0.75 - 0.12;
+		u.uRot.value = Math.sin(time * 0.16) * 0.3 - 0.05;
 		u.uSpin.value = time * 0.07;
 		const p = Math.min(1, (time - morph.start) / MORPH_SECONDS);
 		u.uMorph.value =
@@ -327,7 +367,7 @@ export async function startScene(opts: SceneOptions): Promise<SceneHandle> {
 		);
 		camera.position.lerp(camTarget, 0.04);
 		camera.lookAt(0, 0, 0);
-		composer.render();
+		renderer.render(scene, camera);
 		requestAnimationFrame(tick);
 	}
 	requestAnimationFrame(tick);

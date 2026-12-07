@@ -34,7 +34,7 @@ export function stageLayout(aspect: number): StageLayout {
 	return {
 		textScale: Math.min(1, (visibleW * 0.74) / TEXT_WIDTH),
 		textY: mix(0.45, 0.9, portrait),
-		footerY: mix(2.2, visibleH * 0.3, portrait),
+		footerY: mix(2.05, visibleH * 0.3, portrait),
 		objectScale,
 		globe: [
 			mix(visibleW * 0.19, 0, portrait),
